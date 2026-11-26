@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: voltguard-backend
+    env: python
+    region: oregon
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.0
+      - key: FIRESTORE_PROJECT
+        value: dcengsys
+      - key: DEFAULT_TARIFF_PER_KWH
+        value: "7.85"
+      - key: DEFAULT_MONTHLY_BUDGET
+        value: "2800.0"
+      - key: CORS_ORIGINS
+        value: "https://dcengsys.web.app,https://dcengsys.firebaseapp.com,http://localhost:8080"
