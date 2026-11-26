@@ -10,7 +10,7 @@ const firebaseConfig = {
   appId: "1:101050151029:web:voltguard",
   firestoreBaseUrl: "https://firestore.googleapis.com/v1/projects/dcengsys/databases/(default)/documents",
   deviceId: "esp32_meter_01",
-  renderBackendUrl: ""
+  renderBackendUrl: "https://voltguard-backend-cr1t.onrender.com"
 };
 
 const isFirebaseConfigured = () => true;
