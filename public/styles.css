@@ -974,28 +974,92 @@ body {
 }
 
 /* ==========================================================================
-   Responsive Breakpoints (Tablets & Mobile Phones)
+   Global Fluidity, Grid Overflow Prevention & Scrollbar Polish
    ========================================================================== */
-@media (max-width: 960px) {
+html {
+  font-size: 16px;
+  scroll-behavior: smooth;
+}
+
+body {
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+
+.app-viewport,
+.workspace-grid,
+.window-panel,
+.window-body,
+.kpi-card,
+.chart-wrapper-h300,
+.chart-wrapper-h240 {
+  min-width: 0;
+}
+
+.kpi-val {
+  font-size: clamp(1.25rem, 2.2vw, 2.05rem);
+  overflow-wrap: anywhere;
+  line-height: 1.15;
+}
+
+.brand-text h1 {
+  font-size: clamp(1.05rem, 1.6vw, 1.3rem);
+}
+
+.alerts-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.alerts-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+  border-radius: 9999px;
+}
+
+.alerts-scroll::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.35);
+  border-radius: 9999px;
+}
+
+/* ==========================================================================
+   Responsive Breakpoints (All Screen Sizes: 320px -> 1920px+)
+   ========================================================================== */
+
+/* Large Tablets & Small Laptops */
+@media (max-width: 1120px) {
   .product-header {
-    flex-direction: column;
-    align-items: stretch;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "brand actions"
+      "tabs tabs";
+    align-items: center;
     gap: 12px;
   }
 
-  .view-modes-tabs {
-    width: 100%;
-    overflow-x: auto;
-    justify-content: space-between;
+  .brand-wrapper {
+    grid-area: brand;
   }
 
   .header-actions {
-    justify-content: space-between;
+    grid-area: actions;
+    justify-content: flex-end;
     flex-wrap: wrap;
     gap: 8px;
   }
+
+  .view-modes-tabs {
+    grid-area: tabs;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .tab-btn {
+    flex: 1;
+    justify-content: center;
+    min-height: 38px;
+  }
 }
 
+/* Tablets & Phablets */
 @media (max-width: 768px) {
   body {
     padding: 10px;
@@ -1003,6 +1067,21 @@ body {
 
   .app-viewport {
     gap: 12px;
+  }
+
+  .product-header {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "brand"
+      "actions"
+      "tabs";
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .header-actions {
+    justify-content: space-between;
+    width: 100%;
   }
 
   .kpi-row {
@@ -1014,20 +1093,38 @@ body {
     padding: 14px;
   }
 
-  .kpi-val {
-    font-size: 1.55rem;
-  }
-
   .system-meta-bar {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
     padding: 10px 14px;
     gap: 8px;
   }
 
   .meta-group {
     width: 100%;
-    gap: 10px;
+    gap: 8px 12px;
+  }
+
+  .device-bar-group {
+    display: flex;
+    align-items: center;
+  }
+
+  .device-selector-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .device-select {
+    flex: 1;
+    max-width: none;
+    width: 100%;
+    min-height: 36px;
+  }
+
+  .add-device-btn,
+  .remove-device-btn {
+    min-height: 36px;
   }
 
   .window-header {
@@ -1040,12 +1137,20 @@ body {
     padding: 14px;
   }
 
+  .window-panel.maximized {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+  }
+
   .desktop-only-btn {
     display: none;
   }
 }
 
-@media (max-width: 480px) {
+/* Standard Mobile Phones (360px - 520px) */
+@media (max-width: 520px) {
   body {
     padding: 8px;
   }
@@ -1058,27 +1163,49 @@ body {
     padding: 10px 12px;
   }
 
-  .brand-text h1 {
-    font-size: 1.08rem;
+  .brand-logo-icon {
+    width: 34px;
+    height: 34px;
+    font-size: 1.05rem;
   }
 
   .brand-text span {
-    font-size: 0.64rem;
+    font-size: 0.62rem;
   }
 
   .tab-btn {
-    padding: 6px 8px;
-    font-size: 0.74rem;
-    flex: 1;
-    justify-content: center;
+    padding: 8px 6px;
+    font-size: 0.72rem;
+    min-height: 40px;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .tab-label {
-    display: none;
+    font-size: 0.66rem;
+    line-height: 1;
+  }
+
+  .icon-btn {
+    padding: 6px 10px;
+    min-height: 36px;
+    font-size: 0.78rem;
+  }
+
+  .status-indicator {
+    padding: 5px 10px;
+    font-size: 0.72rem;
   }
 
   .user-email {
     display: none;
+  }
+
+  .user-name {
+    max-width: 90px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .kpi-row {
@@ -1086,21 +1213,20 @@ body {
     gap: 8px;
   }
 
+  .kpi-card {
+    padding: 12px;
+  }
+
   .kpi-val {
-    font-size: 1.32rem;
+    font-size: 1.28rem;
   }
 
   .kpi-val span {
-    font-size: 0.78rem;
+    font-size: 0.75rem;
   }
 
   .kpi-sub {
-    font-size: 0.7rem;
-  }
-
-  .device-select {
-    max-width: 150px;
-    font-size: 0.78rem;
+    font-size: 0.68rem;
   }
 
   .chart-wrapper-h300 {
@@ -1108,11 +1234,20 @@ body {
   }
 
   .chart-wrapper-h240 {
-    height: 190px;
+    height: 195px;
   }
 
   .budget-config-grid {
     grid-template-columns: 1fr;
+  }
+
+  .tariff-row {
+    font-size: 0.8rem;
+    gap: 8px;
+  }
+
+  .tariff-row span:last-child {
+    white-space: nowrap;
   }
 
   .window-title {
@@ -1123,10 +1258,48 @@ body {
     display: none;
   }
 
+  .modal-card {
+    padding: 18px;
+  }
+
+  .modal-actions {
+    flex-direction: column-reverse;
+  }
+
+  .btn-primary,
+  .btn-secondary {
+    width: 100%;
+    min-height: 42px;
+  }
+
   .toast-notification {
     left: 10px;
     right: 10px;
     bottom: 12px;
     max-width: none;
+  }
+}
+
+/* Extra-Small Screens (<= 359px, e.g. 320px devices) */
+@media (max-width: 359px) {
+  .kpi-row {
+    grid-template-columns: 1fr;
+  }
+
+  .tab-label {
+    display: none;
+  }
+
+  .btn-label {
+    display: none;
+  }
+
+  .device-bar-group {
+    flex-wrap: wrap;
+  }
+
+  .add-device-btn {
+    flex: 1;
+    justify-content: center;
   }
 }
