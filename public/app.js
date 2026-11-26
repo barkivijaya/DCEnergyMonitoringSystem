@@ -1,30 +1,36 @@
 // ==========================================================================
-// VoltGuard AI™ Enterprise - Core Engine & Multi-Window Manager
+// VoltGuard AI™ Enterprise - Auth-Gated Real-Time Firestore Engine
 // ==========================================================================
 
-// Global State
+let db = null;
+let currentUser = null;
+let userDevices = []; // Array of { id: string, name: string }
+let activeDeviceId = null;
+
+let userDocUnsub = null;
+let deviceDocUnsub = null;
+
 let currentBudgetINR = 2800.0;
 let currentTariffINR = 7.85;
 const CEA_CO2_FACTOR = 0.82; // 0.82 kg CO2 / kWh (India CEA Grid Factor)
 
 let forecastChart = null;
 let liveStreamChart = null;
-let isSimulatorMode = false;
-let liveTimer = null;
+let chartsInitialized = false;
 
-// Telemetry State (Indian Grid 230V Nominal Single Phase)
+// Real-time Telemetry State (populated strictly from Firestore)
 let currentTelemetry = {
-  voltage: 230.8,
-  current: 1.88,
-  power: 433.9,
-  energy_kwh: 250.30,
-  is_online: true,
+  hasData: false,
+  voltage: 0,
+  current: 0,
+  power: 0,
+  energy_kwh: 0,
   is_overload: false,
-  timestamp: new Date().toLocaleTimeString(),
-  boot_timestamp: "26-Nov-2026 18:04:12"
+  timestamp: "--",
+  boot_timestamp: "--"
 };
 
-// 24-Hour Diurnal Factors (Kaggle/UCI Household Power Consumption profile)
+// 24-Hour Diurnal Factors (used only when Render backend is cold-starting/unreachable)
 const DIURNAL_FACTORS = [
   0.35, 0.28, 0.25, 0.22, 0.26, 0.40,
   0.75, 1.25, 1.40, 1.15, 0.90, 0.85,
@@ -34,15 +40,16 @@ const DIURNAL_FACTORS = [
 
 // Indian Rupee Currency Formatter
 const formatINR = (val) => {
-  return new Intl.NumberFormat('en-IN', {
-    style: 'currency',
-    currency: 'INR',
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
     maximumFractionDigits: 2
   }).format(val || 0);
 };
 
 // Indian Electricity Board Tiered Slab Calculation
 function calculateIndianSlabBill(units) {
+  if (!units || units <= 0) return 0;
   let energyCharge = 0.0;
   if (units <= 100) {
     energyCharge = units * 4.75;
@@ -57,17 +64,397 @@ function calculateIndianSlabBill(units) {
   return subtotal + dutyTax;
 }
 
-// Initialize on DOM ready
-document.addEventListener("DOMContentLoaded", () => {
-  setupCharts();
-  loadData();
-  startLiveStreaming();
-  initFirebaseListener();
+// ==========================================================================
+// Firebase Initialization & Strict Auth Gate
+// ==========================================================================
+window.addEventListener("load", () => {
+  initFirebaseAndAuth();
+  if ("Notification" in window && Notification.permission === "granted") {
+    const label = document.getElementById("notify-perm-label");
+    if (label) label.innerText = "Alerts On";
+  }
 });
 
-// Setup Chart.js instances
+function initFirebaseAndAuth() {
+  if (typeof firebase === "undefined" || !firebase.auth || !firebase.firestore) {
+    document.getElementById("auth-status-msg").innerText = "Firebase SDK failed to load. Check network connection.";
+    return;
+  }
+
+  try {
+    if (!firebase.apps.length) {
+      firebase.initializeApp(firebaseConfig);
+    }
+    db = firebase.firestore();
+
+    firebase.auth().onAuthStateChanged((user) => {
+      currentUser = user;
+      handleAuthStateChanged(user);
+    });
+  } catch (e) {
+    console.error("Firebase init error:", e);
+    document.getElementById("auth-status-msg").innerText = "Auth initialization error: " + e.message;
+  }
+}
+
+function handleAuthStateChanged(user) {
+  const loginScreen = document.getElementById("login-screen");
+  const dashboard = document.getElementById("dashboard-viewport");
+  const statusMsg = document.getElementById("auth-status-msg");
+
+  if (!user) {
+    // User is signed out: tear down listeners, hide dashboard, show login
+    cleanupFirestoreListeners();
+    userDevices = [];
+    activeDeviceId = null;
+    resetTelemetryUI();
+
+    if (dashboard) dashboard.style.display = "none";
+    if (loginScreen) loginScreen.style.display = "flex";
+    if (statusMsg) statusMsg.innerText = "Sign in with Google to access your private energy meters.";
+    return;
+  }
+
+  // User is authenticated
+  if (loginScreen) loginScreen.style.display = "none";
+  if (dashboard) dashboard.style.display = "flex";
+
+  document.getElementById("user-name").innerText = user.displayName || "User";
+  document.getElementById("user-email").innerText = user.email || "";
+  if (user.photoURL) {
+    document.getElementById("user-avatar").src = user.photoURL;
+  }
+
+  if (!chartsInitialized) {
+    setupCharts();
+    chartsInitialized = true;
+  }
+
+  subscribeToUserProfile(user);
+  showToastNotification("Authenticated", `Welcome, ${user.displayName || user.email}`, "info");
+}
+
+async function signInWithGoogle() {
+  if (typeof firebase === "undefined" || !firebase.auth) return;
+  const statusMsg = document.getElementById("auth-status-msg");
+  try {
+    if (statusMsg) statusMsg.innerText = "Opening Google Sign-In...";
+    const provider = new firebase.auth.GoogleAuthProvider();
+    await firebase.auth().signInWithPopup(provider);
+  } catch (err) {
+    console.error("Google Auth error:", err);
+    if (err.code === "auth/popup-blocked") {
+      // Fallback to redirect on mobile browsers that block popups
+      await firebase.auth().signInWithRedirect(new firebase.auth.GoogleAuthProvider());
+    } else if (statusMsg) {
+      statusMsg.innerText = "Sign-in failed: " + err.message;
+    }
+  }
+}
+
+function signOutUser() {
+  if (typeof firebase !== "undefined" && firebase.auth) {
+    firebase.auth().signOut();
+  }
+}
+
+function cleanupFirestoreListeners() {
+  if (userDocUnsub) {
+    userDocUnsub();
+    userDocUnsub = null;
+  }
+  if (deviceDocUnsub) {
+    deviceDocUnsub();
+    deviceDocUnsub = null;
+  }
+}
+
+// ==========================================================================
+// Per-User Profile & Device Registry (users/{uid})
+// ==========================================================================
+function subscribeToUserProfile(user) {
+  if (userDocUnsub) userDocUnsub();
+
+  const userRef = db.collection("users").doc(user.uid);
+  userDocUnsub = userRef.onSnapshot(async (snap) => {
+    if (!snap.exists) {
+      // Create initial user profile on first login (empty devices list)
+      await userRef.set({
+        name: user.displayName || "User",
+        email: user.email || "",
+        devices: [],
+        monthlyBudget: 2800,
+        baseTariff: 7.85,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+      return;
+    }
+
+    const data = snap.data() || {};
+    userDevices = Array.isArray(data.devices) ? data.devices : [];
+
+    if (typeof data.monthlyBudget === "number" && data.monthlyBudget > 0) {
+      currentBudgetINR = data.monthlyBudget;
+      document.getElementById("inp-budget").value = currentBudgetINR;
+    }
+    if (typeof data.baseTariff === "number" && data.baseTariff > 0) {
+      currentTariffINR = data.baseTariff;
+      document.getElementById("inp-tariff").value = currentTariffINR;
+    }
+
+    renderDeviceSelector();
+  }, (err) => {
+    console.error("User profile listener error:", err);
+    showToastNotification("Firestore Error", err.message, "critical");
+  });
+}
+
+function renderDeviceSelector() {
+  const selector = document.getElementById("device-selector");
+  const noDeviceBanner = document.getElementById("no-device-banner");
+  const removeBtn = document.getElementById("btn-remove-device");
+
+  selector.innerHTML = "";
+
+  if (userDevices.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No devices linked";
+    selector.appendChild(opt);
+
+    noDeviceBanner.style.display = "block";
+    removeBtn.style.display = "none";
+    activeDeviceId = null;
+
+    if (deviceDocUnsub) {
+      deviceDocUnsub();
+      deviceDocUnsub = null;
+    }
+    resetTelemetryUI();
+    renderNoDeviceAlert();
+    return;
+  }
+
+  noDeviceBanner.style.display = "none";
+  removeBtn.style.display = "inline-flex";
+
+  userDevices.forEach((dev) => {
+    const opt = document.createElement("option");
+    opt.value = dev.id;
+    opt.textContent = `${dev.name} (${dev.id})`;
+    selector.appendChild(opt);
+  });
+
+  // Preserve activeDeviceId if still in user's list, otherwise select first
+  const stillExists = userDevices.some((d) => d.id === activeDeviceId);
+  if (!stillExists) {
+    activeDeviceId = userDevices[0].id;
+  }
+  selector.value = activeDeviceId;
+  subscribeToDevice(activeDeviceId);
+}
+
+function switchDevice(deviceId) {
+  if (!deviceId || deviceId === activeDeviceId) return;
+  activeDeviceId = deviceId;
+
+  // Clear oscilloscope history for the new device
+  if (liveStreamChart) {
+    liveStreamChart.data.labels = [];
+    liveStreamChart.data.datasets[0].data = [];
+    liveStreamChart.update();
+  }
+
+  subscribeToDevice(deviceId);
+}
+
+function openAddDeviceModal() {
+  document.getElementById("new-device-id").value = "";
+  document.getElementById("new-device-name").value = "";
+  document.getElementById("add-device-modal").style.display = "flex";
+}
+
+function closeAddDeviceModal() {
+  document.getElementById("add-device-modal").style.display = "none";
+}
+
+async function handleAddDeviceSubmit(event) {
+  event.preventDefault();
+  if (!currentUser || !db) return;
+
+  const deviceId = document.getElementById("new-device-id").value.trim();
+  const deviceName = document.getElementById("new-device-name").value.trim();
+
+  if (!/^[A-Za-z0-9_-]{3,40}$/.test(deviceId)) {
+    alert("Device ID must be 3-40 characters (letters, numbers, underscores, or hyphens).");
+    return;
+  }
+
+  if (userDevices.some((d) => d.id === deviceId)) {
+    showToastNotification("Duplicate Device", `Device '${deviceId}' is already in your account.`, "warning");
+    closeAddDeviceModal();
+    switchDevice(deviceId);
+    document.getElementById("device-selector").value = deviceId;
+    return;
+  }
+
+  const saveBtn = document.getElementById("btn-save-device");
+  saveBtn.disabled = true;
+  saveBtn.innerText = "Saving...";
+
+  try {
+    const updatedDevices = [
+      ...userDevices,
+      { id: deviceId, name: deviceName, addedAt: new Date().toISOString() }
+    ];
+
+    await db.collection("users").doc(currentUser.uid).set({
+      devices: updatedDevices
+    }, { merge: true });
+
+    activeDeviceId = deviceId;
+    closeAddDeviceModal();
+    showToastNotification("Device Added", `Linked '${deviceName}' (${deviceId}) to your account.`, "info");
+  } catch (err) {
+    console.error("Failed to add device:", err);
+    alert("Could not save device: " + err.message);
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.innerText = "Save & Connect";
+  }
+}
+
+async function removeCurrentDevice() {
+  if (!currentUser || !db || !activeDeviceId) return;
+  const dev = userDevices.find((d) => d.id === activeDeviceId);
+  const label = dev ? `${dev.name} (${dev.id})` : activeDeviceId;
+
+  if (!confirm(`Remove ${label} from your dashboard?`)) return;
+
+  try {
+    const updatedDevices = userDevices.filter((d) => d.id !== activeDeviceId);
+    await db.collection("users").doc(currentUser.uid).set({
+      devices: updatedDevices
+    }, { merge: true });
+    showToastNotification("Device Removed", `${label} unlinked from your account.`, "info");
+  } catch (err) {
+    console.error("Error removing device:", err);
+    alert("Failed to remove device: " + err.message);
+  }
+}
+
+// ==========================================================================
+// Real-Time Device Telemetry Listener (devices/{deviceId})
+// ==========================================================================
+function subscribeToDevice(deviceId) {
+  if (deviceDocUnsub) {
+    deviceDocUnsub();
+    deviceDocUnsub = null;
+  }
+  if (!deviceId || !db) return;
+
+  const deviceRef = db.collection("devices").doc(deviceId);
+  deviceDocUnsub = deviceRef.onSnapshot((doc) => {
+    if (!doc.exists) {
+      resetTelemetryUI();
+      setDeviceStatusBadge("waiting");
+      renderWaitingForDeviceAlert(deviceId);
+      return;
+    }
+
+    const f = doc.data() || {};
+    currentTelemetry = {
+      hasData: true,
+      voltage: parseFloat(f.voltage) || 0,
+      current: parseFloat(f.current) || 0,
+      power: parseFloat(f.power) || ((parseFloat(f.voltage) || 0) * (parseFloat(f.current) || 0)),
+      energy_kwh: parseFloat(f.energy_kwh) || 0,
+      is_overload: Boolean(f.is_overload) || (parseFloat(f.current) > 4.0),
+      timestamp: f.timestamp || new Date().toLocaleTimeString(),
+      boot_timestamp: f.boot_time || f.timestamp || new Date().toLocaleTimeString()
+    };
+
+    document.getElementById("boot-time-str").innerText = currentTelemetry.timestamp;
+    renderTelemetry(currentTelemetry);
+    updateMonthlyProjections();
+    generatePredictions(currentTelemetry.current, currentTelemetry.voltage);
+  }, (err) => {
+    console.error("Device listener error:", err);
+    setDeviceStatusBadge("waiting");
+    showToastNotification("Telemetry Error", err.message, "critical");
+  });
+}
+
+function resetTelemetryUI() {
+  currentTelemetry = {
+    hasData: false,
+    voltage: 0,
+    current: 0,
+    power: 0,
+    energy_kwh: 0,
+    is_overload: false,
+    timestamp: "--",
+    boot_timestamp: "--"
+  };
+
+  document.getElementById("live-voltage").innerHTML = `-- <span>V</span>`;
+  document.getElementById("live-current").innerHTML = `-- <span>A</span>`;
+  document.getElementById("live-power").innerHTML = `-- <span>W</span>`;
+  document.getElementById("kpi-mtd-cost").innerText = "₹0.00";
+  document.getElementById("kpi-mtd-kwh").innerText = "0.000 Units";
+  document.getElementById("boot-time-str").innerText = "--";
+
+  document.getElementById("eom-bill").innerText = "₹0.00";
+  document.getElementById("eom-kwh").innerText = "0.0 Units";
+  document.getElementById("next-month-bill").innerText = "₹0.00";
+  document.getElementById("next-month-kwh").innerText = "0.0 Units";
+  document.getElementById("curr-daily-burn").innerText = "₹0.00/day";
+  document.getElementById("safe-daily-limit").innerText = "₹0.00/day";
+  document.getElementById("co2-metric").innerText = "0.0 kg CO₂e";
+  document.getElementById("budget-progress-bar").style.width = "0%";
+  document.getElementById("budget-pct-text").innerText = `0% of ${formatINR(currentBudgetINR)} used`;
+  document.getElementById("peak-amp-fc").innerText = "-- A";
+  document.getElementById("peak-watt-fc").innerText = "-- W";
+
+  if (forecastChart) {
+    forecastChart.data.labels = [];
+    forecastChart.data.datasets[0].data = [];
+    forecastChart.data.datasets[1].data = [];
+    forecastChart.update();
+  }
+  if (liveStreamChart) {
+    liveStreamChart.data.labels = [];
+    liveStreamChart.data.datasets[0].data = [];
+    liveStreamChart.update();
+  }
+}
+
+function setDeviceStatusBadge(state) {
+  const badge = document.getElementById("device-status-badge");
+  if (!badge) return;
+
+  if (state === "overload") {
+    badge.style.background = "rgba(244, 63, 94, 0.2)";
+    badge.style.borderColor = "rgba(244, 63, 94, 0.45)";
+    badge.style.color = "#f43f5e";
+    badge.innerHTML = `<span class="pulse-dot" style="background: #f43f5e; box-shadow: 0 0 10px #f43f5e;"></span> OVERLOAD`;
+  } else if (state === "live") {
+    badge.style.background = "rgba(16, 185, 129, 0.12)";
+    badge.style.borderColor = "rgba(16, 185, 129, 0.3)";
+    badge.style.color = "#34d399";
+    badge.innerHTML = `<span class="pulse-dot"></span> LIVE`;
+  } else {
+    badge.style.background = "rgba(245, 158, 11, 0.12)";
+    badge.style.borderColor = "rgba(245, 158, 11, 0.35)";
+    badge.style.color = "#fbbf24";
+    badge.innerHTML = `<span class="pulse-dot" style="background: #f59e0b; box-shadow: 0 0 10px #f59e0b;"></span> WAITING`;
+  }
+}
+
+// ==========================================================================
+// Chart.js Setup & Rendering
+// ==========================================================================
 function setupCharts() {
-  // 1. AI 24h Load Forecast Chart (Amps & Watts)
   const ctxForecast = document.getElementById("forecastChart").getContext("2d");
   forecastChart = new Chart(ctxForecast, {
     type: "line",
@@ -83,7 +470,7 @@ function setupCharts() {
           yAxisID: "yAmps",
           fill: true,
           tension: 0.35,
-          pointRadius: 3,
+          pointRadius: 2.5,
           pointBackgroundColor: "#38bdf8"
         },
         {
@@ -104,29 +491,28 @@ function setupCharts() {
       maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
       scales: {
-        x: { grid: { color: "rgba(255,255,255,0.05)" }, ticks: { color: "#94a3b8" } },
+        x: { grid: { color: "rgba(255,255,255,0.05)" }, ticks: { color: "#94a3b8", maxTicksLimit: 8 } },
         yAmps: {
           type: "linear",
           position: "left",
-          title: { display: true, text: "Current (Amps)", color: "#38bdf8", font: { weight: "bold" } },
+          title: { display: true, text: "Amps", color: "#38bdf8", font: { weight: "bold" } },
           grid: { color: "rgba(255,255,255,0.06)" },
           ticks: { color: "#94a3b8" }
         },
         yWatts: {
           type: "linear",
           position: "right",
-          title: { display: true, text: "Power (Watts)", color: "#818cf8", font: { weight: "bold" } },
+          title: { display: true, text: "Watts", color: "#818cf8", font: { weight: "bold" } },
           grid: { drawOnChartArea: false },
           ticks: { color: "#94a3b8" }
         }
       },
       plugins: {
-        legend: { labels: { color: "#f8fafc", font: { size: 12, weight: 600 } } }
+        legend: { labels: { color: "#f8fafc", font: { size: 11, weight: 600 } } }
       }
     }
   });
 
-  // 2. Real-Time Oscilloscope Telemetry Chart
   const ctxLive = document.getElementById("liveStreamChart").getContext("2d");
   liveStreamChart = new Chart(ctxLive, {
     type: "line",
@@ -147,23 +533,24 @@ function setupCharts() {
       responsive: true,
       maintainAspectRatio: false,
       scales: {
-        x: { grid: { color: "rgba(255,255,255,0.04)" }, ticks: { color: "#94a3b8", maxTicksLimit: 10 } },
+        x: { grid: { color: "rgba(255,255,255,0.04)" }, ticks: { color: "#94a3b8", maxTicksLimit: 8 } },
         y: { grid: { color: "rgba(255,255,255,0.06)" }, ticks: { color: "#94a3b8" } }
       },
       plugins: {
-        legend: { labels: { color: "#f8fafc" } }
+        legend: { labels: { color: "#f8fafc", font: { size: 11 } } }
       }
     }
   });
 }
 
-// 24-Hour AI Prediction Generator (Render Backend with Client-Side Fallback)
+// 24-Hour AI Prediction Generator (Render Backend with Client Fallback)
 async function generatePredictions(currentAmps, currentVoltage) {
-  // If Render Backend URL is configured, try calling it
+  if (!forecastChart) return;
+
   if (firebaseConfig && firebaseConfig.renderBackendUrl) {
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2500); // 2.5s fallback
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
       const resp = await fetch(`${firebaseConfig.renderBackendUrl}/api/predict`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -180,9 +567,9 @@ async function generatePredictions(currentAmps, currentVoltage) {
       if (resp.ok) {
         const data = await resp.json();
         if (data.forecast_24h && data.forecast_24h.length > 0) {
-          const labels = data.forecast_24h.map(f => f.step + " (" + f.time + ")");
-          const ampData = data.forecast_24h.map(f => f.predicted_amps);
-          const wattData = data.forecast_24h.map(f => f.predicted_watts);
+          const labels = data.forecast_24h.map((f) => `${f.step} (${f.time})`);
+          const ampData = data.forecast_24h.map((f) => f.predicted_amps);
+          const wattData = data.forecast_24h.map((f) => f.predicted_watts);
 
           forecastChart.data.labels = labels;
           forecastChart.data.datasets[0].data = ampData;
@@ -191,20 +578,20 @@ async function generatePredictions(currentAmps, currentVoltage) {
 
           const maxAmp = Math.max(...ampData);
           const maxWatt = Math.max(...wattData);
-          document.getElementById("peak-amp-fc").innerText = `${maxAmp.toFixed(2)} A (Render)`;
+          document.getElementById("peak-amp-fc").innerText = `${maxAmp.toFixed(2)} A`;
           document.getElementById("peak-watt-fc").innerText = `${maxWatt.toFixed(1)} W`;
           return;
         }
       }
     } catch (e) {
-      console.warn("Render backend unreachable or timed out; using client-side AI engine.");
+      console.warn("Render backend unreachable/timed out; using client-side AI fallback.");
     }
   }
 
-  // Standalone Client-Side AI Engine Fallback
+  // Client-Side AI Fallback
   const now = new Date();
   const currentHour = now.getHours();
-  const baseScale = currentAmps / Math.max(0.1, DIURNAL_FACTORS[currentHour]);
+  const baseScale = Math.max(0.05, currentAmps) / Math.max(0.1, DIURNAL_FACTORS[currentHour]);
 
   const labels = [];
   const ampData = [];
@@ -246,28 +633,24 @@ function updateMonthlyProjections() {
   const projectedEomUnits = mtdUnits + (avgDailyUnits * daysRemaining);
   const projectedEomBillINR = calculateIndianSlabBill(projectedEomUnits);
 
-  const nextMonthUnits = projectedEomUnits * 1.05; // seasonal 5% bump
+  const nextMonthUnits = projectedEomUnits * 1.05;
   const nextMonthBillINR = calculateIndianSlabBill(nextMonthUnits);
 
-  // Carbon Footprint in kg CO2
   const co2Kg = mtdUnits * CEA_CO2_FACTOR;
 
-  // Active Slab Determination
   let slabBadge = "Slab 1 (0-100 Units)";
   if (mtdUnits > 200) slabBadge = "Slab 3 (> 200 Units)";
   else if (mtdUnits > 100) slabBadge = "Slab 2 (101-200 Units)";
   document.getElementById("active-slab-badge").innerText = slabBadge;
 
-  // Render to UI
   document.getElementById("kpi-mtd-cost").innerText = formatINR(mtdCostINR);
-  document.getElementById("kpi-mtd-kwh").innerText = `${mtdUnits.toFixed(1)} Units`;
+  document.getElementById("kpi-mtd-kwh").innerText = `${mtdUnits.toFixed(3)} Units`;
   document.getElementById("eom-bill").innerText = formatINR(projectedEomBillINR);
   document.getElementById("eom-kwh").innerText = `${projectedEomUnits.toFixed(1)} Units`;
   document.getElementById("next-month-bill").innerText = formatINR(nextMonthBillINR);
   document.getElementById("next-month-kwh").innerText = `${nextMonthUnits.toFixed(1)} Units`;
-  document.getElementById("co2-metric").innerText = `${co2Kg.toFixed(1)} kg CO₂e`;
+  document.getElementById("co2-metric").innerText = `${co2Kg.toFixed(2)} kg CO₂e`;
 
-  // Budget calculations in INR ₹
   const pctUsed = Math.min(100, (mtdCostINR / currentBudgetINR) * 100);
   const progressFill = document.getElementById("budget-progress-bar");
   progressFill.style.width = `${pctUsed}%`;
@@ -279,19 +662,29 @@ function updateMonthlyProjections() {
     progressFill.classList.remove("over-budget");
   }
 
-  document.getElementById("budget-pct-text").innerText = `${pctUsed.toFixed(1)}% of ${formatINR(currentBudgetINR)} budget used`;
-  document.getElementById("days-left-text").innerText = `${daysRemaining} days remaining`;
+  document.getElementById("budget-pct-text").innerText = `${pctUsed.toFixed(1)}% of ${formatINR(currentBudgetINR)} used`;
+  document.getElementById("days-left-text").innerText = `${daysRemaining} days left`;
 
-  // Safe Daily Spending Limit
   const safeDailyBudgetINR = daysRemaining > 0 ? (currentBudgetINR - mtdCostINR) / daysRemaining : 0.0;
   document.getElementById("safe-daily-limit").innerText = `${formatINR(Math.max(0, safeDailyBudgetINR))}/day`;
   document.getElementById("curr-daily-burn").innerText = `${formatINR(mtdCostINR / Math.max(1, currentDay))}/day`;
 
-  // Trigger Alerts
   updateAlertsList(isOverBudget, projectedEomBillINR, currentTelemetry.is_overload);
 }
 
-// Alert Notification Engine
+// ==========================================================================
+// Real Alerts & Audit Stream
+// ==========================================================================
+function renderNoDeviceAlert() {
+  const container = document.getElementById("alerts-container");
+  container.innerHTML = `<div class="alert-card info"><span>📡</span><div><strong>NO DEVICE LINKED:</strong> Click <strong>+ Add Device</strong> above and enter your ESP32 <code>DEVICE_ID</code> to stream live telemetry.</div></div>`;
+}
+
+function renderWaitingForDeviceAlert(deviceId) {
+  const container = document.getElementById("alerts-container");
+  container.innerHTML = `<div class="alert-card warning"><span>⏳</span><div><strong>WAITING FOR HARDWARE:</strong> Listening to Firestore <code>devices/${deviceId}</code>. Power on your ESP32 with Wi-Fi to see live readings.</div></div>`;
+}
+
 function updateAlertsList(isOverBudget, projectedEomBillINR, isOverload) {
   const container = document.getElementById("alerts-container");
   container.innerHTML = "";
@@ -299,89 +692,82 @@ function updateAlertsList(isOverBudget, projectedEomBillINR, isOverload) {
   if (isOverload) {
     const el = document.createElement("div");
     el.className = "alert-card critical";
-    el.innerHTML = `<span>🚨</span><div><strong>LOAD SPIKE / OVERLOAD ALERT:</strong> Real-time power or current exceeded threshold (>4.0A). Inspect domestic heating/motor equipment immediately.</div>`;
+    el.innerHTML = `<span>🚨</span><div><strong>LOAD SPIKE / OVERLOAD ALERT:</strong> Real-time current exceeded safe threshold (>4.0A) on <strong>${activeDeviceId}</strong>.</div>`;
     container.appendChild(el);
-    triggerSystemNotification("OVERLOAD SPIKE ALERT", "Current exceeded threshold (>4.0A). Power load is surging!", "critical");
+    triggerSystemNotification("OVERLOAD SPIKE ALERT", `Device ${activeDeviceId} exceeded 4.0A!`, "critical");
   }
 
   if (isOverBudget) {
     const el = document.createElement("div");
     el.className = "alert-card warning";
-    el.innerHTML = `<span>⚠️</span><div><strong>TARIFF SLAB BUDGET ALERT:</strong> Projected monthly bill of <strong>${formatINR(projectedEomBillINR)}</strong> will breach your defined <strong>${formatINR(currentBudgetINR)}</strong> ceiling.</div>`;
+    el.innerHTML = `<span>⚠️</span><div><strong>TARIFF SLAB BUDGET ALERT:</strong> Projected monthly bill of <strong>${formatINR(projectedEomBillINR)}</strong> exceeds your <strong>${formatINR(currentBudgetINR)}</strong> ceiling.</div>`;
     container.appendChild(el);
-    triggerSystemNotification("BUDGET CEILING BREACH", `Projected bill of ${formatINR(projectedEomBillINR)} exceeds your defined budget.`, "warning");
+    triggerSystemNotification("BUDGET CEILING BREACH", `Projected bill of ${formatINR(projectedEomBillINR)} exceeds your budget.`, "warning");
   }
 
   const bootEl = document.createElement("div");
   bootEl.className = "alert-card info";
-  bootEl.innerHTML = `<span>🟢</span><div><strong>DEVICE BOOT / SESSION LOG:</strong> Meter esp32_meter_01 connected and telemetry streaming authenticated via Cloud Firestore.</div>`;
+  bootEl.innerHTML = `<span>🟢</span><div><strong>FIRESTORE LIVE STREAM:</strong> Device <strong>${activeDeviceId}</strong> synced at ${currentTelemetry.timestamp} (${currentTelemetry.voltage.toFixed(1)}V, ${currentTelemetry.current.toFixed(2)}A).</div>`;
   container.appendChild(bootEl);
 }
 
-// Render Telemetry
+// Render Live Telemetry to KPIs and Oscilloscope
 function renderTelemetry(data) {
   document.getElementById("live-voltage").innerHTML = `${data.voltage.toFixed(1)} <span>V</span>`;
   document.getElementById("live-current").innerHTML = `${data.current.toFixed(2)} <span>A</span>`;
   document.getElementById("live-power").innerHTML = `${data.power.toFixed(1)} <span>W</span>`;
 
-  const badge = document.getElementById("device-status-badge");
-  if (data.is_overload) {
-    badge.style.background = "rgba(244, 63, 94, 0.2)";
-    badge.style.color = "#f43f5e";
-    badge.innerHTML = `<span class="pulse-dot" style="background: #f43f5e; box-shadow: 0 0 10px #f43f5e;"></span> OVERLOAD ALERT`;
-  } else {
-    badge.style.background = "rgba(16, 185, 129, 0.12)";
-    badge.style.color = "#34d399";
-    badge.innerHTML = `<span class="pulse-dot"></span> SYSTEM LIVE`;
-  }
+  setDeviceStatusBadge(data.is_overload ? "overload" : "live");
 
-  const nowStr = new Date().toLocaleTimeString();
-  liveStreamChart.data.labels.push(nowStr);
-  liveStreamChart.data.datasets[0].data.push(data.power);
+  if (liveStreamChart) {
+    const nowStr = new Date().toLocaleTimeString();
+    liveStreamChart.data.labels.push(nowStr);
+    liveStreamChart.data.datasets[0].data.push(data.power);
 
-  if (liveStreamChart.data.labels.length > 20) {
-    liveStreamChart.data.labels.shift();
-    liveStreamChart.data.datasets[0].data.shift();
-  }
-  liveStreamChart.update();
-}
-
-// Live Simulated Jitter Stream
-function startLiveStreaming() {
-  liveTimer = setInterval(() => {
-    if (isSimulatorMode) {
-      const noise = (Math.random() - 0.5) * 0.08;
-      currentTelemetry.current = Math.max(0.25, +(currentTelemetry.current + noise).toFixed(2));
-      currentTelemetry.voltage = +(230.0 + (Math.random() - 0.5) * 2.2).toFixed(1);
-      currentTelemetry.power = +(currentTelemetry.voltage * currentTelemetry.current).toFixed(1);
-      currentTelemetry.energy_kwh += +(currentTelemetry.power / (1000 * 3600)).toFixed(5);
-      currentTelemetry.is_overload = currentTelemetry.power > 750.0 || currentTelemetry.current > 4.0;
-      renderTelemetry(currentTelemetry);
+    if (liveStreamChart.data.labels.length > 20) {
+      liveStreamChart.data.labels.shift();
+      liveStreamChart.data.datasets[0].data.shift();
     }
-  }, 2000);
+    liveStreamChart.update();
+  }
 }
 
-// Budget Input Change Handler
-function updateBudgetConfig() {
+// Budget Input Change Handler (Persists to Firestore users/{uid})
+async function updateBudgetConfig() {
   const bInput = parseFloat(document.getElementById("inp-budget").value);
   const tInput = parseFloat(document.getElementById("inp-tariff").value);
   if (!isNaN(bInput) && bInput > 0) currentBudgetINR = bInput;
   if (!isNaN(tInput) && tInput > 0) currentTariffINR = tInput;
-  updateMonthlyProjections();
+
+  if (currentTelemetry.hasData) {
+    updateMonthlyProjections();
+  }
+
+  if (currentUser && db) {
+    try {
+      await db.collection("users").doc(currentUser.uid).set({
+        monthlyBudget: currentBudgetINR,
+        baseTariff: currentTariffINR
+      }, { merge: true });
+    } catch (e) {
+      console.warn("Could not persist budget config:", e);
+    }
+  }
 }
 
+// ==========================================================================
 // Multi-Window View Controller
-function switchViewMode(mode) {
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  event.currentTarget.classList.add("active");
+// ==========================================================================
+function switchViewMode(mode, btnEl) {
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+  if (btnEl) btnEl.classList.add("active");
 
   const winForecast = document.getElementById("win-forecast");
   const winBudget = document.getElementById("win-budget");
   const winTelemetry = document.getElementById("win-telemetry");
   const winAlerts = document.getElementById("win-alerts");
 
-  // Reset spans
-  [winForecast, winBudget, winTelemetry, winAlerts].forEach(w => {
+  [winForecast, winBudget, winTelemetry, winAlerts].forEach((w) => {
     w.style.display = "flex";
     w.classList.remove("col-12");
   });
@@ -402,7 +788,6 @@ function switchViewMode(mode) {
     winAlerts.style.display = "none";
     winBudget.classList.add("col-12");
   } else {
-    // 'all': restore original grid layout
     winForecast.className = "window-panel col-8";
     winBudget.className = "window-panel col-4";
     winTelemetry.className = "window-panel col-6";
@@ -410,13 +795,11 @@ function switchViewMode(mode) {
   }
 }
 
-// Window Maximize / Restore Toggle
 function toggleMaximize(panelId) {
   const panel = document.getElementById(panelId);
   panel.classList.toggle("maximized");
 }
 
-// Popout Window Function (for secondary monitors)
 function popoutWindow() {
   const win = window.open(
     window.location.href,
@@ -428,155 +811,11 @@ function popoutWindow() {
   }
 }
 
-// Toggle Live Firestore Sync vs Local Simulator
-function toggleSimOrLive() {
-  isSimulatorMode = !isSimulatorMode;
-  const label = document.getElementById("mode-label");
-  if (isSimulatorMode) {
-    label.innerText = "Simulator (Active)";
-    label.style.color = "#f59e0b";
-  } else {
-    label.innerText = "Firestore Sync";
-    label.style.color = "#38bdf8";
-  }
-}
-
-// Initial Data Load
-function loadData() {
-  renderTelemetry(currentTelemetry);
-  generatePredictions(currentTelemetry.current, currentTelemetry.voltage);
-  updateMonthlyProjections();
-  document.getElementById("boot-time-str").innerText = currentTelemetry.boot_timestamp;
-}
-
-// Cloud Firestore Sync (Project: dcengsys)
-async function initFirebaseListener() {
-  console.log("VoltGuard AI: Connecting to Cloud Firestore (dcengsys)...");
-
-  async function syncFirestore() {
-    if (isSimulatorMode) return;
-
-    try {
-      // 1. Live Telemetry
-      const resLive = await fetch("https://firestore.googleapis.com/v1/projects/dcengsys/databases/(default)/documents/devices/esp32_meter_01");
-      if (resLive.ok) {
-        const liveJson = await resLive.json();
-        if (liveJson.fields) {
-          const f = liveJson.fields;
-          if (f.voltage) currentTelemetry.voltage = parseFloat(f.voltage.doubleValue || f.voltage.integerValue);
-          if (f.current) currentTelemetry.current = parseFloat(f.current.doubleValue || f.current.integerValue);
-          if (f.power) currentTelemetry.power = parseFloat(f.power.doubleValue || f.power.integerValue);
-          if (f.energy_kwh) currentTelemetry.energy_kwh = parseFloat(f.energy_kwh.doubleValue || f.energy_kwh.integerValue);
-          if (f.boot_time) currentTelemetry.boot_timestamp = f.boot_time.stringValue;
-          
-          renderTelemetry(currentTelemetry);
-          generatePredictions(currentTelemetry.current, currentTelemetry.voltage);
-        }
-      }
-
-      // 2. Predictions Document
-      const resPred = await fetch("https://firestore.googleapis.com/v1/projects/dcengsys/databases/(default)/documents/devices/esp32_meter_01_predictions");
-      if (resPred.ok) {
-        const predJson = await resPred.json();
-        if (predJson.fields) {
-          const pf = predJson.fields;
-          if (pf.projected_eom_bill) document.getElementById("eom-bill").innerText = formatINR(pf.projected_eom_bill.doubleValue);
-          if (pf.projected_eom_kwh) document.getElementById("eom-kwh").innerText = `${pf.projected_eom_kwh.doubleValue.toFixed(1)} Units`;
-          if (pf.next_month_bill) document.getElementById("next-month-bill").innerText = formatINR(pf.next_month_bill.doubleValue);
-          if (pf.next_month_kwh) document.getElementById("next-month-kwh").innerText = `${pf.next_month_kwh.doubleValue.toFixed(1)} Units`;
-          if (pf.safe_daily_cost_limit) document.getElementById("safe-daily-limit").innerText = `${formatINR(pf.safe_daily_cost_limit.doubleValue)}/day`;
-        }
-      }
-    } catch (e) {
-      console.warn("Firestore sync warning:", e);
-    }
-  }
-
-  await syncFirestore();
-  setInterval(syncFirestore, 4000);
-}
-
-
-// ==========================================================================
-// Google Authentication Engine
-// ==========================================================================
-let currentUser = null;
-
-function initAuth() {
-  if (typeof firebase !== "undefined" && firebase.auth) {
-    try {
-      if (!firebase.apps.length) {
-        firebase.initializeApp(firebaseConfig);
-      }
-      firebase.auth().onAuthStateChanged((user) => {
-        currentUser = user;
-        updateAuthUI(user);
-      });
-    } catch (e) {
-      console.warn("Firebase Auth init note:", e.message);
-    }
-  }
-}
-
-function updateAuthUI(user) {
-  const btnLogin = document.getElementById("btn-google-login");
-  const widgetProfile = document.getElementById("user-profile");
-  
-  if (user) {
-    if (btnLogin) btnLogin.style.display = "none";
-    if (widgetProfile) {
-      widgetProfile.style.display = "flex";
-      document.getElementById("user-name").innerText = user.displayName || "Google User";
-      document.getElementById("user-email").innerText = user.email || "";
-      if (user.photoURL) {
-        document.getElementById("user-avatar").src = user.photoURL;
-      }
-    }
-    showToastNotification("Authenticated", `Welcome back, ${user.displayName || 'User'}!`, "info");
-  } else {
-    if (btnLogin) btnLogin.style.display = "inline-flex";
-    if (widgetProfile) widgetProfile.style.display = "none";
-  }
-}
-
-async function signInWithGoogle() {
-  if (typeof firebase !== "undefined" && firebase.auth) {
-    try {
-      const provider = new firebase.auth.GoogleAuthProvider();
-      await firebase.auth().signInWithPopup(provider);
-    } catch (err) {
-      console.error("Google Auth error:", err);
-      // Demo fallback if API key is not yet set in firebase-config.js
-      if (err.code === "auth/invalid-api-key" || err.message.includes("API key")) {
-        const dummyName = prompt("Firebase Web API Key not set yet in public/firebase-config.js. Enter your name to test logged-in profile:", "Dr. Vijaya");
-        if (dummyName) {
-          updateAuthUI({
-            displayName: dummyName,
-            email: "vijaya@dcengsys.com",
-            photoURL: "https://lh3.googleusercontent.com/a/default-user"
-          });
-        }
-      } else {
-        alert("Sign-in note: " + err.message);
-      }
-    }
-  }
-}
-
-function signOutUser() {
-  if (typeof firebase !== "undefined" && firebase.auth) {
-    firebase.auth().signOut().then(() => updateAuthUI(null)).catch(() => updateAuthUI(null));
-  } else {
-    updateAuthUI(null);
-  }
-}
-
 // ==========================================================================
 // Web Audio Synthesizer & Desktop Push Notifications Engine
 // ==========================================================================
 let lastNotificationTime = 0;
 
-// Synthesize professional alert tones without external audio files
 function playAudioChime(type) {
   try {
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -586,7 +825,6 @@ function playAudioChime(type) {
     gain.connect(audioCtx.destination);
 
     if (type === "critical") {
-      // Urgent two-tone alarm (880Hz -> 440Hz)
       osc.type = "sawtooth";
       osc.frequency.setValueAtTime(880, audioCtx.currentTime);
       osc.frequency.exponentialRampToValueAtTime(440, audioCtx.currentTime + 0.3);
@@ -595,7 +833,6 @@ function playAudioChime(type) {
       osc.start();
       osc.stop(audioCtx.currentTime + 0.35);
     } else {
-      // Pleasant info chime (520Hz -> 660Hz)
       osc.type = "sine";
       osc.frequency.setValueAtTime(520, audioCtx.currentTime);
       osc.frequency.exponentialRampToValueAtTime(660, audioCtx.currentTime + 0.25);
@@ -618,33 +855,27 @@ function requestNotificationPermission() {
   Notification.requestPermission().then((permission) => {
     const label = document.getElementById("notify-perm-label");
     if (permission === "granted") {
-      if (label) label.innerText = "Alerts Active";
-      showToastNotification("Notifications Enabled", "You will now receive desktop alerts for load spikes & budget limits.", "info");
+      if (label) label.innerText = "Alerts On";
+      showToastNotification("Notifications Enabled", "You will receive alerts for load spikes & budget limits.", "info");
       playAudioChime("info");
     } else {
-      if (label) label.innerText = "Alerts Blocked";
+      if (label) label.innerText = "Alerts Off";
     }
   });
 }
 
 function triggerSystemNotification(title, message, severity = "info") {
   const now = Date.now();
-  // Throttle duplicate notifications to once every 45 seconds
   if (now - lastNotificationTime < 45000 && severity !== "critical") return;
   lastNotificationTime = now;
 
-  // 1. Play Audio Alert
   playAudioChime(severity);
-
-  // 2. Show in-app Toast Notification
   showToastNotification(title, message, severity);
 
-  // 3. Dispatch Native OS Desktop Notification (works when browser tab is in background)
   if ("Notification" in window && Notification.permission === "granted") {
     try {
       new Notification(`VoltGuard AI: ${title}`, {
         body: message,
-        icon: "https://cdn-icons-png.flaticon.com/512/2983/2983802.png",
         tag: title
       });
     } catch (e) {}
@@ -659,26 +890,17 @@ function showToastNotification(title, message, severity) {
     document.body.appendChild(toast);
   }
 
-  toast.className = `toast-notification ${severity === 'critical' ? 'toast-danger' : ''}`;
+  toast.className = `toast-notification ${severity === "critical" ? "toast-danger" : ""}`;
   toast.innerHTML = `
-    <span style="font-size: 1.3rem;">${severity === 'critical' ? '🚨' : '⚡'}</span>
+    <span style="font-size: 1.3rem;">${severity === "critical" ? "🚨" : "⚡"}</span>
     <div>
       <strong style="color: #fff; font-size: 0.88rem; display: block;">${title}</strong>
       <span style="color: #cbd5e1; font-size: 0.8rem;">${message}</span>
     </div>
   `;
 
-  // Auto-dismiss after 6 seconds
   setTimeout(() => {
-    if (toast) toast.remove();
+    const el = document.getElementById("active-toast-alert");
+    if (el) el.remove();
   }, 6000);
 }
-
-// Attach auth initialization
-window.addEventListener("load", () => {
-  initAuth();
-  if ("Notification" in window && Notification.permission === "granted") {
-    const label = document.getElementById("notify-perm-label");
-    if (label) label.innerText = "Alerts Active";
-  }
-});

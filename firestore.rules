@@ -2,16 +2,19 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // Devices telemetry and live status
+    // Only authenticated users can read; ESP32 hardware writes via REST
     match /devices/{deviceId} {
-      allow read: if true;
-      allow write: if true; // In production, restrict to authenticated device or token
+      allow read: if request.auth != null;
+      allow write: if true;
       
       match /sessions/{sessionId} {
-        allow read, write: if true;
+        allow read: if request.auth != null;
+        allow write: if true;
       }
       
       match /history/{historyId} {
-        allow read, write: if true;
+        allow read: if request.auth != null;
+        allow write: if true;
       }
     }
     

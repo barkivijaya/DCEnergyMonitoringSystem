@@ -2,97 +2,129 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
   <title>VoltGuard AI™ - Enterprise Smart Energy Intelligence</title>
   <link rel="stylesheet" href="styles.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <!-- Firebase SDKs for Google Authentication -->
+  <!-- Firebase SDKs for Google Authentication & Cloud Firestore -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 </head>
 <body>
-  <div class="app-viewport">
-    
+
+  <!-- Auth-Gated Login Screen (Shown when unauthenticated) -->
+  <div id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="login-logo">⚡</div>
+      <h1>VoltGuard AI™ <span class="pro-badge">PRO</span></h1>
+      <p class="login-subtitle">Enterprise Smart Energy Telemetry &amp; Indian Tariff Intelligence</p>
+      <div class="login-features">
+        <div class="login-feature-item"><span>📡</span> Real-time ESP32 Cloud Firestore Streaming</div>
+        <div class="login-feature-item"><span>🔮</span> 24-Hour AI Load &amp; Amp Forecasting</div>
+        <div class="login-feature-item"><span>₹</span> Indian Slab Billing &amp; Budget Alerts</div>
+        <div class="login-feature-item"><span>🔒</span> Private Per-User Device Isolation</div>
+      </div>
+      <button class="google-signin-btn login-cta" onclick="signInWithGoogle()" id="btn-login-screen">
+        <svg width="18" height="18" viewBox="0 0 18 18">
+          <path fill="#4285F4" d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.616z"/>
+          <path fill="#34A853" d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332C2.438 15.983 5.482 18 9 18z"/>
+          <path fill="#FBBC05" d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707s.102-1.167.282-1.707V4.961H.957C.347 6.175 0 7.55 0 9s.347 2.825.957 4.039l3.007-2.332z"/>
+          <path fill="#EA4335" d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0 5.482 0 2.438 2.017.957 4.961L3.964 7.293C4.672 5.166 6.656 3.58 9 3.58z"/>
+        </svg>
+        <span>Sign in with Google</span>
+      </button>
+      <p id="auth-status-msg" class="auth-status-msg">Checking authentication session...</p>
+    </div>
+  </div>
+
+  <!-- Authenticated Dashboard Viewport -->
+  <div class="app-viewport" id="dashboard-viewport" style="display: none;">
+
     <!-- Commercial Top Navigation Bar -->
     <header class="product-header">
       <div class="brand-wrapper">
         <div class="brand-logo-icon">⚡</div>
         <div class="brand-text">
-          <h1>VoltGuard AI™ <span style="font-size: 0.75rem; background: rgba(56, 189, 248, 0.2); padding: 2px 6px; border-radius: 4px; color: #38bdf8;">PRO</span></h1>
-          <span>Smart Energy Telemetry & Tariff Intelligence</span>
+          <h1>VoltGuard AI™ <span class="pro-badge">PRO</span></h1>
+          <span>Smart Energy Telemetry &amp; Tariff Intelligence</span>
         </div>
       </div>
 
       <!-- Multi-Window Workspace Mode Switcher -->
-      <nav class="view-modes-tabs">
-        <button class="tab-btn active" onclick="switchViewMode('all')">
-          <span>⊞</span> All-in-One Grid
+      <nav class="view-modes-tabs" aria-label="Workspace View Modes">
+        <button class="tab-btn active" onclick="switchViewMode('all', this)" title="All-in-One Grid">
+          <span>⊞</span> <span class="tab-label">All-in-One</span>
         </button>
-        <button class="tab-btn" onclick="switchViewMode('forecast')">
-          <span>🔮</span> AI Forecaster
+        <button class="tab-btn" onclick="switchViewMode('forecast', this)" title="AI Forecaster">
+          <span>🔮</span> <span class="tab-label">AI Forecaster</span>
         </button>
-        <button class="tab-btn" onclick="switchViewMode('telemetry')">
-          <span>📈</span> Live Oscilloscope
+        <button class="tab-btn" onclick="switchViewMode('telemetry', this)" title="Live Oscilloscope">
+          <span>📈</span> <span class="tab-label">Oscilloscope</span>
         </button>
-        <button class="tab-btn" onclick="switchViewMode('financial')">
-          <span>₹</span> Tariff & Budget
+        <button class="tab-btn" onclick="switchViewMode('financial', this)" title="Tariff &amp; Budget">
+          <span>₹</span> <span class="tab-label">Tariff &amp; Budget</span>
         </button>
       </nav>
 
       <!-- System Health, Notifications, Auth & Actions -->
       <div class="header-actions">
         <div class="status-indicator" id="device-status-badge">
-          <span class="pulse-dot"></span> SYSTEM LIVE
+          <span class="pulse-dot"></span> <span id="device-status-text">WAITING</span>
         </div>
-        
-        <button class="icon-btn" onclick="requestNotificationPermission()" id="notify-perm-btn" title="Enable Desktop Push Alerts">
-          <span>🔔</span> <span id="notify-perm-label">Alerts On</span>
+
+        <button class="icon-btn" onclick="requestNotificationPermission()" id="notify-perm-btn" title="Enable Push Alerts">
+          <span>🔔</span> <span class="btn-label" id="notify-perm-label">Alerts</span>
         </button>
 
-        <button class="icon-btn" onclick="toggleSimOrLive()" id="mode-toggle-btn" title="Toggle Hardware Sync / AI Sim">
-          <span>🔄</span> <span id="mode-label">Firestore Sync</span>
-        </button>
-        
-        <button class="icon-btn" onclick="popoutWindow()" title="Open Detached Window on Second Monitor">
-          <span>⤢</span> Pop-Out
+        <button class="icon-btn desktop-only-btn" onclick="popoutWindow()" title="Open Detached Window on Second Monitor">
+          <span>⤢</span> <span class="btn-label">Pop-Out</span>
         </button>
 
-        <!-- Google Authentication Widget -->
-        <div id="auth-section">
-          <button class="google-signin-btn" onclick="signInWithGoogle()" id="btn-google-login">
-            <svg width="16" height="16" viewBox="0 0 18 18">
-              <path fill="#4285F4" d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.616z"/>
-              <path fill="#34A853" d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332C2.438 15.983 5.482 18 9 18z"/>
-              <path fill="#FBBC05" d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707s.102-1.167.282-1.707V4.961H.957C.347 6.175 0 7.55 0 9s.347 2.825.957 4.039l3.007-2.332z"/>
-              <path fill="#EA4335" d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0 5.482 0 2.438 2.017.957 4.961L3.964 7.293C4.672 5.166 6.656 3.58 9 3.58z"/>
-            </svg>
-            <span>Sign in with Google</span>
-          </button>
-
-          <div class="user-profile-widget" id="user-profile" style="display: none;">
-            <img src="https://lh3.googleusercontent.com/a/default-user" alt="Avatar" id="user-avatar" class="user-avatar">
-            <div class="user-info">
-              <span class="user-name" id="user-name">User</span>
-              <span class="user-email" id="user-email">user@gmail.com</span>
-            </div>
-            <button class="logout-btn" onclick="signOutUser()" title="Sign Out">✕</button>
+        <!-- Authenticated User Profile Widget -->
+        <div class="user-profile-widget" id="user-profile">
+          <img src="https://lh3.googleusercontent.com/a/default-user" alt="Avatar" id="user-avatar" class="user-avatar">
+          <div class="user-info">
+            <span class="user-name" id="user-name">User</span>
+            <span class="user-email" id="user-email">user@gmail.com</span>
           </div>
+          <button class="logout-btn" onclick="signOutUser()" title="Sign Out">✕</button>
         </div>
-
       </div>
     </header>
 
-    <!-- System Telemetry Meta Ribbon -->
+    <!-- System Telemetry & Device Management Ribbon -->
     <div class="system-meta-bar">
-      <div class="meta-group">
-        <div class="meta-item">Meter Unit: <strong>esp32_meter_01 (Main DB)</strong></div>
-        <div class="meta-item">Grid Standard: <strong>230V / 50Hz (Indian Grid)</strong></div>
-        <div class="meta-item">Session Login: <span id="boot-time-str">Loading...</span></div>
+      <div class="meta-group device-bar-group">
+        <div class="meta-item device-selector-wrap">
+          <label for="device-selector">Meter:</label>
+          <select id="device-selector" class="device-select" onchange="switchDevice(this.value)">
+            <option value="">No devices added</option>
+          </select>
+        </div>
+        <button class="add-device-btn" onclick="openAddDeviceModal()" title="Register a new ESP32 Device">
+          <span>＋</span> Add Device
+        </button>
+        <button class="remove-device-btn" id="btn-remove-device" onclick="removeCurrentDevice()" title="Remove selected device" style="display: none;">
+          🗑
+        </button>
       </div>
       <div class="meta-group">
-        <div class="meta-item">Database: <strong style="color: #38bdf8;">Cloud Firestore (dcengsys)</strong></div>
+        <div class="meta-item">Grid: <strong>230V / 50Hz</strong></div>
+        <div class="meta-item">Last Sync: <span id="boot-time-str">--</span></div>
+        <div class="meta-item">DB: <strong style="color: #38bdf8;">Firestore (dcengsys)</strong></div>
       </div>
     </div>
+
+    <!-- Empty-State Onboarding Banner (Shown when user has 0 devices) -->
+    <section id="no-device-banner" class="no-device-banner" style="display: none;">
+      <div class="no-device-content">
+        <div class="no-device-icon">📡</div>
+        <h2>No ESP32 Energy Meters Linked</h2>
+        <p>Add your ESP32 device ID (e.g., <code>esp32_meter_01</code>) to start receiving live voltage, current, power, and Indian tariff analytics from Cloud Firestore.</p>
+        <button class="add-device-cta" onclick="openAddDeviceModal()">＋ Register Your First ESP32 Device</button>
+      </div>
+    </section>
 
     <!-- Executive KPI Row -->
     <section class="kpi-row" id="kpi-section">
@@ -101,7 +133,7 @@
           <span class="kpi-label">Grid Voltage</span>
           <span class="kpi-icon" style="color: #38bdf8;">🔌</span>
         </div>
-        <div class="kpi-val" id="live-voltage">230.0 <span>V</span></div>
+        <div class="kpi-val" id="live-voltage">-- <span>V</span></div>
         <div class="kpi-sub">GPIO 34 ADC (Ratio 7.5)</div>
       </div>
 
@@ -110,7 +142,7 @@
           <span class="kpi-label">Current Load</span>
           <span class="kpi-icon" style="color: #10b981;">⚡</span>
         </div>
-        <div class="kpi-val" id="live-current">1.85 <span>A</span></div>
+        <div class="kpi-val" id="live-current">-- <span>A</span></div>
         <div class="kpi-sub">HW-872 Hall Sensor (GPIO 35)</div>
       </div>
 
@@ -119,31 +151,31 @@
           <span class="kpi-label">Active Power</span>
           <span class="kpi-icon" style="color: #f59e0b;">💡</span>
         </div>
-        <div class="kpi-val" id="live-power">425.5 <span>W</span></div>
+        <div class="kpi-val" id="live-power">-- <span>W</span></div>
         <div class="kpi-sub">Real Power (V × I)</div>
       </div>
 
       <div class="kpi-card">
         <div class="kpi-header">
-          <span class="kpi-label">MTD Units & Bill</span>
+          <span class="kpi-label">MTD Units &amp; Bill</span>
           <span class="kpi-icon" style="color: #818cf8;">₹</span>
         </div>
-        <div class="kpi-val" id="kpi-mtd-cost">₹1,840.50</div>
-        <div class="kpi-sub"><strong id="kpi-mtd-kwh" style="color: #fff;">250.3 Units</strong> consumed</div>
+        <div class="kpi-val" id="kpi-mtd-cost">₹0.00</div>
+        <div class="kpi-sub"><strong id="kpi-mtd-kwh" style="color: #fff;">0.000 Units</strong> consumed</div>
       </div>
     </section>
 
     <!-- Multi-Window Workspace Main Grid -->
     <main class="workspace-grid" id="main-workspace">
-      
+
       <!-- Window Panel 1: AI 24-Hour Load & Amp Forecast -->
       <article class="window-panel col-8" id="win-forecast">
         <div class="window-header">
           <div class="window-title">
-            <span>🔮</span> 24-Hour Dynamic Amp & Watt Forecast (AI Auto-Learning)
+            <span>🔮</span> 24-Hour Dynamic Amp &amp; Watt Forecast
           </div>
           <div class="window-controls">
-            <span style="font-size: 0.78rem; color: var(--text-muted); margin-right: 8px;">
+            <span class="peak-badge">
               Peak: <strong id="peak-amp-fc" style="color: #38bdf8;">-- A</strong> (<span id="peak-watt-fc" style="color: #818cf8;">-- W</span>)
             </span>
             <button class="win-control-btn" onclick="toggleMaximize('win-forecast')" title="Maximize Window">⛶</button>
@@ -160,34 +192,34 @@
       <article class="window-panel col-4" id="win-budget">
         <div class="window-header">
           <div class="window-title">
-            <span>💰</span> Smart Budget & Indian Tariff Slab
+            <span>💰</span> Smart Budget &amp; Tariff Slab
           </div>
           <div class="window-controls">
-            <span class="slab-tier-badge" id="active-slab-badge">Slab 3 Active</span>
+            <span class="slab-tier-badge" id="active-slab-badge">Slab 1 (0-100 Units)</span>
             <button class="win-control-btn" onclick="toggleMaximize('win-budget')" title="Maximize Window">⛶</button>
           </div>
         </div>
         <div class="window-body budget-slab-display">
-          
+
           <div class="budget-config-grid">
             <div class="input-field">
               <label for="inp-budget">Monthly Budget (₹)</label>
-              <input type="number" id="inp-budget" value="2800" step="100" onchange="updateBudgetConfig()">
+              <input type="number" id="inp-budget" value="2800" step="100" min="100" onchange="updateBudgetConfig()">
             </div>
             <div class="input-field">
               <label for="inp-tariff">Base Tariff (₹/Unit)</label>
-              <input type="number" id="inp-tariff" value="7.85" step="0.25" onchange="updateBudgetConfig()">
+              <input type="number" id="inp-tariff" value="7.85" step="0.25" min="1" onchange="updateBudgetConfig()">
             </div>
           </div>
 
           <!-- Progress Meter -->
           <div class="budget-meter-wrapper">
             <div class="meter-labels">
-              <span id="budget-pct-text">78% of ₹2,800 used</span>
-              <span id="days-left-text" style="color: var(--text-muted);">5 days left</span>
+              <span id="budget-pct-text">0% of ₹2,800 used</span>
+              <span id="days-left-text" style="color: var(--text-muted);">-- days left</span>
             </div>
             <div class="meter-track">
-              <div class="meter-fill" id="budget-progress-bar"></div>
+              <div class="meter-fill" id="budget-progress-bar" style="width: 0%;"></div>
             </div>
           </div>
 
@@ -195,31 +227,31 @@
           <div class="tariff-rows">
             <div class="tariff-row">
               <span>Projected Month-End Bill</span>
-              <span id="eom-bill" style="color: #38bdf8; font-size: 1rem;">₹2,224.65</span>
+              <span id="eom-bill" style="color: #38bdf8; font-size: 1rem;">₹0.00</span>
             </div>
             <div class="tariff-row">
               <span>Projected Month-End Units</span>
-              <span id="eom-kwh">288.8 Units</span>
+              <span id="eom-kwh">0.0 Units</span>
             </div>
             <div class="tariff-row">
               <span>Next Month Estimated Bill</span>
-              <span id="next-month-bill" style="color: #818cf8;">₹2,397.50</span>
+              <span id="next-month-bill" style="color: #818cf8;">₹0.00</span>
             </div>
             <div class="tariff-row">
               <span>Next Month Expected Units</span>
-              <span id="next-month-kwh">306.1 Units</span>
+              <span id="next-month-kwh">0.0 Units</span>
             </div>
             <div class="tariff-row">
               <span>Current Daily Burn Rate</span>
-              <span id="curr-daily-burn">₹70.78/day</span>
+              <span id="curr-daily-burn">₹0.00/day</span>
             </div>
             <div class="tariff-row">
               <span>Safe Daily Budget Ceiling</span>
-              <span id="safe-daily-limit" style="color: #10b981;">₹191.89/day</span>
+              <span id="safe-daily-limit" style="color: #10b981;">₹0.00/day</span>
             </div>
             <div class="tariff-row">
               <span>CO₂ Carbon Footprint (CEA)</span>
-              <span id="co2-metric" style="color: #94a3b8;">205.2 kg CO₂e</span>
+              <span id="co2-metric" style="color: #94a3b8;">0.0 kg CO₂e</span>
             </div>
           </div>
 
@@ -230,7 +262,7 @@
       <article class="window-panel col-6" id="win-telemetry">
         <div class="window-header">
           <div class="window-title">
-            <span>📈</span> Real-Time Power Telemetry Oscilloscope
+            <span>📈</span> Real-Time Power Oscilloscope
           </div>
           <div class="window-controls">
             <button class="win-control-btn" onclick="toggleMaximize('win-telemetry')" title="Maximize Window">⛶</button>
@@ -247,21 +279,49 @@
       <article class="window-panel col-6" id="win-alerts">
         <div class="window-header">
           <div class="window-title">
-            <span>🔔</span> Enterprise Alert Stream & Uptime Audit
+            <span>🔔</span> Alert Stream &amp; Device Audit
           </div>
           <div class="window-controls">
-            <span style="font-size: 0.75rem; color: #38bdf8;">Auto-Monitoring</span>
+            <span class="auto-mon-label">Live Firestore</span>
             <button class="win-control-btn" onclick="toggleMaximize('win-alerts')" title="Maximize Window">⛶</button>
           </div>
         </div>
         <div class="window-body">
           <div class="alerts-scroll" id="alerts-container">
-            <!-- Dynamically injected -->
+            <!-- Dynamically injected from real Firestore events -->
           </div>
         </div>
       </article>
 
     </main>
+  </div>
+
+  <!-- Add Device Modal -->
+  <div id="add-device-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3><span>📡</span> Register ESP32 Device</h3>
+        <button class="modal-close" onclick="closeAddDeviceModal()">✕</button>
+      </div>
+      <form id="add-device-form" onsubmit="handleAddDeviceSubmit(event)">
+        <div class="input-field">
+          <label for="new-device-id">ESP32 Device ID (matches firmware DEVICE_ID)</label>
+          <input type="text" id="new-device-id" placeholder="e.g., esp32_meter_01" required pattern="[A-Za-z0-9_-]{3,40}" title="3-40 characters: letters, numbers, underscores, or hyphens">
+        </div>
+        <div class="input-field" style="margin-top: 12px;">
+          <label for="new-device-name">Friendly Name / Location</label>
+          <input type="text" id="new-device-name" placeholder="e.g., Main DB Meter" required maxlength="50">
+        </div>
+        <div class="modal-hint">
+          Your ESP32 must be configured to PATCH telemetry to:<br>
+          <code>projects/dcengsys/databases/(default)/documents/devices/&lt;device_id&gt;</code>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" onclick="closeAddDeviceModal()">Cancel</button>
+          <button type="submit" class="btn-primary" id="btn-save-device">Save &amp; Connect</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script src="firebase-config.js"></script>
