@@ -25,10 +25,12 @@ venv/
 ENV/
 
 # Sensitive Firebase Service Account Keys & Secrets
+credentials/
 *firebase-adminsdk*.json
 service-account*.json
 .env
 .env.local
+legacy/
 
 # IDE
 .vscode/
