@@ -24,6 +24,9 @@ wheels/
 venv/
 ENV/
 
+# Firebase cache
+.firebase/
+
 # Sensitive Firebase Service Account Keys & Secrets
 credentials/
 *firebase-adminsdk*.json
