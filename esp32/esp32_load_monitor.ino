@@ -14,6 +14,9 @@
  */
 
 #include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Wire.h>
@@ -21,13 +24,28 @@
 #include <time.h>
 
 // ---------------- WI-FI & FIREBASE / FIRESTORE CREDENTIALS ----------------
-// Replace with your Wi-Fi credentials
-const char* WIFI_SSID     = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+// Optional fallback Wi-Fi credentials (or leave empty to configure via AP at 192.168.4.1)
+const char* DEFAULT_WIFI_SSID     = "";
+const char* DEFAULT_WIFI_PASSWORD = "";
+const char* AP_SETUP_PASSWORD     = "voltguard123";
 
 // Target Google Cloud Firestore Project: dcengsys
 const char* FIRESTORE_PROJECT_ID = "dcengsys";
-const char* DEVICE_ID = "esp32_meter_01";
+
+// Hold BOOT button (GPIO 0) for 2 seconds to open Wi-Fi AP setup anytime
+const int CONFIG_BUTTON_PIN = 0;
+const unsigned long CONFIG_HOLD_MS = 2000;
+const byte DNS_PORT = 53;
+
+Preferences prefs;
+WebServer apServer(80);
+DNSServer dnsServer;
+
+bool apModeActive = false;
+unsigned long buttonPressStartMs = 0;
+String cfgWifiSsid;
+String cfgWifiPass;
+String hardwareDeviceId;
 
 // ---------------- LCD ----------------
 LiquidCrystal_I2C lcd(0x27, 16, 2);
@@ -137,15 +155,15 @@ void sendToFirebase(bool isBootEvent = false) {
   client.setInsecure(); // Skip SSL cert validation for simple REST push
   HTTPClient https;
 
-  // 1. Update Live Telemetry in Cloud Firestore: devices/esp32_meter_01
-  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIRESTORE_PROJECT_ID) + "/databases/(default)/documents/devices/" + String(DEVICE_ID);
+  // 1. Update Live Telemetry in Cloud Firestore: devices/<hardwareDeviceId>
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIRESTORE_PROJECT_ID) + "/databases/(default)/documents/devices/" + hardwareDeviceId;
 
   if (https.begin(client, url)) {
     https.addHeader("Content-Type", "application/json");
 
     // Format Firestore typed fields (doubleValue, stringValue, booleanValue)
     String jsonPayload = "{\"fields\":{";
-    jsonPayload += "\"device_id\":{\"stringValue\":\"" + String(DEVICE_ID) + "\"},";
+    jsonPayload += "\"device_id\":{\"stringValue\":\"" + hardwareDeviceId + "\"},";
     jsonPayload += "\"timestamp\":{\"stringValue\":\"" + getFormattedTime() + "\"},";
     jsonPayload += "\"voltage\":{\"doubleValue\":" + String(voltage, 2) + "},";
     jsonPayload += "\"current\":{\"doubleValue\":" + String(current, 3) + "},";
@@ -171,7 +189,7 @@ void sendToFirebase(bool isBootEvent = false) {
 
   // 2. If it's a boot/login event, also push to sessions collection
   if (isBootEvent) {
-    String logUrl = "https://firestore.googleapis.com/v1/projects/" + String(FIRESTORE_PROJECT_ID) + "/databases/(default)/documents/devices/" + String(DEVICE_ID) + "/sessions";
+    String logUrl = "https://firestore.googleapis.com/v1/projects/" + String(FIRESTORE_PROJECT_ID) + "/databases/(default)/documents/devices/" + hardwareDeviceId + "/sessions";
     if (https.begin(client, logUrl)) {
       https.addHeader("Content-Type", "application/json");
       String logPayload = "{\"fields\":{\"event\":{\"stringValue\":\"DEVICE_TURNED_ON\"},\"timestamp\":{\"stringValue\":\"" + getFormattedTime() + "\"}}}";
@@ -226,11 +244,147 @@ void printReadings() {
   }
 }
 
+// ---------------- HARDWARE UID & AP WI-FI SETUP ----------------
+String sanitizeIdToken(const String& raw) {
+  String out;
+  out.reserve(raw.length());
+  for (size_t i = 0; i < raw.length(); i++) {
+    char c = raw.charAt(i);
+    if (isalnum((unsigned char)c) || c == '-' || c == '_') out += c;
+    else if (c == ' ') out += '-';
+  }
+  return out;
+}
+
+void initHardwareDeviceId() {
+  String chipModel = sanitizeIdToken(String(ESP.getChipModel()));
+  if (chipModel.length() == 0) chipModel = "ESP32";
+  uint8_t chipRev = ESP.getChipRevision();
+  uint64_t efuseMac = ESP.getEfuseMac();
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%04X%08X", (uint16_t)(efuseMac >> 32), (uint32_t)efuseMac);
+
+  hardwareDeviceId = chipModel + "-R" + String(chipRev) + "-" + String(macHex);
+  if (hardwareDeviceId.length() > 40) {
+    hardwareDeviceId = hardwareDeviceId.substring(0, 40);
+  }
+}
+
+String htmlEscape(const String& s) {
+  String out;
+  out.reserve(s.length() + 12);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+void loadWifiConfig() {
+  prefs.begin("voltguard", true);
+  cfgWifiSsid = prefs.getString("wifi_ssid", DEFAULT_WIFI_SSID);
+  cfgWifiPass = prefs.getString("wifi_pass", DEFAULT_WIFI_PASSWORD);
+  prefs.end();
+}
+
+void saveWifiConfig(const String& ssid, const String& pass) {
+  prefs.begin("voltguard", false);
+  prefs.putString("wifi_ssid", ssid);
+  prefs.putString("wifi_pass", pass);
+  prefs.end();
+}
+
+void handleApRoot() {
+  String page = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>VoltGuard Wi-Fi Setup</title>"
+    "<style>body{font-family:sans-serif;max-width:400px;margin:24px auto;padding:0 16px;background:#0f172a;color:#e2e8f0;}"
+    "input{width:100%;padding:10px;margin:6px 0 14px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;}"
+    "button{width:100%;padding:12px;border:0;border-radius:8px;background:#38bdf8;color:#0f172a;font-weight:700;font-size:16px;cursor:pointer;}"
+    ".meta{background:#1e293b;padding:10px 12px;border-radius:8px;margin-bottom:16px;font-size:13px;word-break:break-all;}</style></head><body>"
+    "<h2>VoltGuard Wi-Fi Setup</h2>"
+    "<div class='meta'><strong>Unique Device UID:</strong><br>" + htmlEscape(hardwareDeviceId) + "</div>"
+    "<form method='POST' action='/save'>"
+    "<label>Wi-Fi SSID</label><input name='ssid' value='" + htmlEscape(cfgWifiSsid) + "' required>"
+    "<label>Wi-Fi Password</label><input name='pass' type='password' placeholder='Enter Wi-Fi password'>"
+    "<button type='submit'>Save &amp; Connect</button>"
+    "</form></body></html>";
+  apServer.send(200, "text/html", page);
+}
+
+void handleApSave() {
+  String newSsid = apServer.arg("ssid");
+  String newPass = apServer.arg("pass");
+  newSsid.trim();
+  if (newPass.length() == 0) newPass = cfgWifiPass;
+  saveWifiConfig(newSsid, newPass);
+
+  apServer.send(
+    200,
+    "text/html",
+    "<html><body style='font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;'>"
+    "<h3>Saved!</h3><p>Rebooting ESP32 and connecting to Wi-Fi...</p></body></html>"
+  );
+  delay(1000);
+  ESP.restart();
+}
+
+void handleApCaptiveRedirect() {
+  apServer.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+  apServer.send(302, "text/plain", "");
+}
+
+void startApPortal() {
+  if (apModeActive) return;
+  apModeActive = true;
+
+  String apSsid = "VoltGuard-" + hardwareDeviceId.substring(max(0, (int)hardwareDeviceId.length() - 4));
+  WiFi.mode(WIFI_AP_STA);
+  if (strlen(AP_SETUP_PASSWORD) >= 8) {
+    WiFi.softAP(apSsid.c_str(), AP_SETUP_PASSWORD);
+  } else {
+    WiFi.softAP(apSsid.c_str());
+  }
+
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+  apServer.on("/", HTTP_GET, handleApRoot);
+  apServer.on("/save", HTTP_POST, handleApSave);
+  apServer.onNotFound(handleApCaptiveRedirect);
+  apServer.begin();
+
+  Serial.println("\n[AP] Captive portal active. Connect to: " + apSsid);
+  Serial.println("[AP] Open http://dcmonitor.local or http://" + WiFi.softAPIP().toString());
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("AP:" + apSsid.substring(0, 13));
+  lcd.setCursor(0, 1);
+  lcd.print(WiFi.softAPIP());
+}
+
+void checkConfigButton() {
+  if (digitalRead(CONFIG_BUTTON_PIN) == LOW) {
+    if (buttonPressStartMs == 0) buttonPressStartMs = millis();
+    else if (!apModeActive && (millis() - buttonPressStartMs >= CONFIG_HOLD_MS)) {
+      startApPortal();
+    }
+  } else {
+    buttonPressStartMs = 0;
+  }
+}
+
 // ---------------- SETUP ----------------
 void setup() {
   Serial.begin(115200);
+  pinMode(CONFIG_BUTTON_PIN, INPUT_PULLUP);
   pinMode(ALERT_LED_PIN, OUTPUT);
   digitalWrite(ALERT_LED_PIN, LOW);
+
+  initHardwareDeviceId();
+  loadWifiConfig();
+  Serial.println("\n[DEVICE] Unique Hardware UID: " + hardwareDeviceId);
 
   analogReadResolution(12);
   analogSetPinAttenuation(VOLTAGE_PIN, ADC_11db);
@@ -243,13 +397,19 @@ void setup() {
   lcd.setCursor(0, 0);
   lcd.print("ESP32 SMART LOAD");
   lcd.setCursor(0, 1);
-  lcd.print("Booting & WiFi..");
+  lcd.print(hardwareDeviceId.substring(max(0, (int)hardwareDeviceId.length() - 16)));
   delay(1500);
+
+  if (cfgWifiSsid.length() == 0) {
+    startApPortal();
+    return;
+  }
 
   // Initialize Wi-Fi
   Serial.print("Connecting to Wi-Fi SSID: ");
-  Serial.println(WIFI_SSID);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.println(cfgWifiSsid);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
 
   int wifiAttempts = 0;
   while (WiFi.status() != WL_CONNECTED && wifiAttempts < 20) {
@@ -269,7 +429,9 @@ void setup() {
     lcd.print(WiFi.localIP());
     delay(2000);
   } else {
-    Serial.println("\n[WIFI] Failed to connect. Running in offline logging mode.");
+    Serial.println("\n[WIFI] Failed to connect. Opening AP setup portal...");
+    startApPortal();
+    return;
   }
 
   // Calibrate zero load current
@@ -285,6 +447,15 @@ void setup() {
 
 // ---------------- MAIN LOOP ----------------
 void loop() {
+  checkConfigButton();
+
+  if (apModeActive) {
+    dnsServer.processNextRequest();
+    apServer.handleClient();
+    delay(10);
+    return;
+  }
+
   unsigned long currentTime = millis();
 
   // 1. Read Sensors
